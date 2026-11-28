@@ -5,7 +5,8 @@
  * Target Deployment: Render Cloud Hosting & TiDB Cloud Serverless (MySQL)
  * Complete with Multi-Tenant Baileys WhatsApp, MTN SMS v3.0.0 API Gateway,
  * Wati Webhook, Job Seeker Subscriptions, Unique Vacancy Links,
- * Firm-Linked Sender Routing, MySQL Direct-Insert Support & Deduplicated Messaging
+ * Firm-Linked Sender Routing, Full Event Notifications,
+ * MySQL Direct-Insert Support & Deduplicated Messaging
  * ============================================================================
  */
 
@@ -425,7 +426,6 @@ async function getFirmSenderConfig(lawyerId) {
         }
     }
 
-    // Check any phone/sender column that may exist on the firm record or env
     const firmPhoneCandidate =
         firmRow?.phone ||
         firmRow?.whatsapp_number ||
@@ -449,6 +449,7 @@ async function getFirmSenderConfig(lawyerId) {
     return {
         lawyerId: lawyerId || null,
         firmName: firmRow?.firm_name || 'Law Firm',
+        firmPhone: firmPhoneCandidate ? formatMsisdn(firmPhoneCandidate) : null,
         whatsappTenantId: tenantKey,
         whatsappNumber: resolvedWaNumber || null,
         smsSenderAddress: resolvedSmsSender || null
@@ -491,13 +492,11 @@ async function sendWhatsAppMessage(phone, message, lawyerId = 'default', options
     const { force = false } = options;
     const formattedPhone = normalizePhone(phone);
     if (!formattedPhone) {
-        console.warn('[BAILEYS SOCKET] Phone missing.');
         return false;
     }
 
     const messageHash = buildMessageHash(message);
     if (!force && await hasAlreadySent(formattedPhone, 'whatsapp', messageHash)) {
-        console.log(`[BAILEYS SOCKET][Tenant ${lawyerId}] Duplicate WhatsApp suppressed for +${formattedPhone}.`);
         return true;
     }
 
@@ -509,14 +508,11 @@ async function sendWhatsAppMessage(phone, message, lawyerId = 'default', options
             const jid = `${formattedPhone}@s.whatsapp.net`;
             await activeSock.sendMessage(jid, { text: message });
             await recordNotificationSent(lawyerId, formattedPhone, 'whatsapp', message, messageHash);
-            console.log(`[BAILEYS SOCKET][Tenant ${lawyerId}] WhatsApp message dispatched successfully to +${formattedPhone}`);
             return true;
         } catch (waErr) {
             console.warn(`[BAILEYS SOCKET][Tenant ${lawyerId}] WhatsApp send failed:`, waErr.message);
-            return false;
         }
     }
-    console.warn(`[BAILEYS SOCKET][Tenant ${lawyerId}] Socket not connected for this tenant.`);
     return false;
 }
 
@@ -555,7 +551,6 @@ async function sendSmsApi(phone, message, lawyerId = null, options = {}) {
 
     const messageHash = buildMessageHash(message);
     if (!force && await hasAlreadySent(formattedPhone, 'sms', messageHash)) {
-        console.log(`[MTN SMS] Duplicate SMS suppressed for +${formattedPhone}.`);
         return { deduplicated: true, status: 'ALREADY_SENT' };
     }
 
@@ -588,18 +583,6 @@ async function sendSmsApi(phone, message, lawyerId = null, options = {}) {
     };
 
     const url = `${baseUrl}${endpointPath}`;
-
-    console.log('[MTN SMS v3 OUTGOING REQUEST]:', {
-        url,
-        firmId: lawyerId,
-        senderAddress,
-        headers: {
-            'Content-Type': headers['Content-Type'],
-            'transactionId': headers['transactionId'],
-            'Authorization': 'Bearer [REDACTED]'
-        },
-        payload
-    });
 
     try {
         const response = await axios.post(url, payload, {
@@ -640,6 +623,26 @@ async function dispatchDualNotification(phone, message, lawyerId = 'default', op
     }
 }
 
+// --- UNIVERSAL EVENT NOTIFIER (NOTIFIES TARGET RECIPIENT + FIRM LINKED NUMBER) ---
+async function notifyAllRelevantParties({ lawyerId, recipientPhone, message, includeFirmLine = true }) {
+    const firmSender = await getFirmSenderConfig(lawyerId);
+    const targets = new Set();
+
+    if (recipientPhone) {
+        const cleanRec = normalizePhone(recipientPhone);
+        if (cleanRec) targets.add(cleanRec);
+    }
+    if (includeFirmLine && firmSender.firmPhone) {
+        targets.add(firmSender.firmPhone);
+    }
+
+    for (const targetPhone of targets) {
+        await dispatchDualNotification(targetPhone, message, lawyerId, {
+            senderAddressOverride: firmSender.smsSenderAddress
+        });
+    }
+}
+
 // --- JOB SUBSCRIBER ALERT DISPATCHER (ALWAYS USING POSTING FIRM'S LINKED NUMBER) ---
 function formatJobAlertMessage(job, firmName, senderNumber, shareUrl) {
     return [
@@ -665,7 +668,6 @@ async function notifyJobSubscribers(job, firmName, shareUrl, lawyerId) {
         const activeFirmName = firmName || firmSender.firmName;
         const senderNumber = firmSender.whatsappNumber || firmSender.smsSenderAddress || null;
 
-        // Ensure the posting firm's WhatsApp socket is initialized/connected
         if (lawyerId) {
             await connectMessagingSocket(lawyerId);
         }
@@ -759,7 +761,7 @@ setInterval(async () => {
         `);
         for (const client of pendingClients) {
             const msg = `Dear ${client.full_name}, your information has been captured into the system by ${client.firm_name || 'our firm'}. Thank you for choosing our practice.`;
-            await dispatchDualNotification(client.phone, msg, client.lawyer_id);
+            await notifyAllRelevantParties({ lawyerId: client.lawyer_id, recipientPhone: client.phone, message: msg });
         }
 
         const [upcomingDeadlines] = await pool.query(`
@@ -773,7 +775,7 @@ setInterval(async () => {
         for (const dl of upcomingDeadlines) {
             if (dl.client_phone) {
                 const msg = `Reminder: Dear ${dl.client_name}, you have a scheduled court appearance or appointment ("${dl.title}") hosted by ${dl.firm_name} in 2 days on ${dl.due_date}.`;
-                await dispatchDualNotification(dl.client_phone, msg, dl.lawyer_id);
+                await notifyAllRelevantParties({ lawyerId: dl.lawyer_id, recipientPhone: dl.client_phone, message: msg });
                 await pool.query('UPDATE court_deadlines SET reminder_sent = 1 WHERE id = ?', [dl.id]);
             }
         }
@@ -836,7 +838,7 @@ app.get('/', (req, res) => {
         provisionedMysqlFirms: provisionedFirmIds.size,
         watiChatbotWebhook: 'active',
         smsGateway: 'active (MTN Messaging SMS v3.0.0)',
-        version: '6.5.0-production',
+        version: '6.6.0-production',
         timestamp: new Date().toISOString()
     });
 });
@@ -881,7 +883,7 @@ app.post('/api/admin/sync-mysql-firms', async (req, res) => {
 
 app.post('/api/register', async (req, res) => {
     try {
-        const { firmName, email, password } = req.body;
+        const { firmName, email, password, phone } = req.body;
         if (!firmName || !email || !password) {
             return res.status(400).json({ error: 'All fields are strictly required.' });
         }
@@ -919,6 +921,14 @@ app.post('/api/register', async (req, res) => {
         provisionedFirmIds.add(result.insertId);
         connectMessagingSocket(result.insertId);
 
+        if (phone) {
+            await notifyAllRelevantParties({
+                lawyerId: result.insertId,
+                recipientPhone: phone,
+                message: `Welcome to L3 Legal Suite! Firm "${firmName}" (#${result.insertId}) is registered (${initialPaymentStatus === 'paid' ? 'Active' : 'Pending R300 activation'}).`
+            });
+        }
+
         res.status(201).json({
             success: true,
             requiresPayment: !isFreeActivation,
@@ -945,10 +955,19 @@ app.post('/api/payfast/notify', async (req, res) => {
         const paymentData = req.body;
         if (paymentData && (paymentData.payment_status === 'COMPLETE' || paymentData.status === 'COMPLETE')) {
             const payerEmail = paymentData.email_address || paymentData.m_payment_id;
+            const firmId = paymentData.custom_str1 || 0;
             await pool.query(
                 "UPDATE lawyers SET payment_status = 'paid' WHERE email = ? OR id = ?",
-                [payerEmail, paymentData.custom_str1 || 0]
+                [payerEmail, firmId]
             );
+            const [firms] = await pool.query('SELECT * FROM lawyers WHERE email = ? OR id = ? LIMIT 1', [payerEmail, firmId]);
+            if (firms.length > 0) {
+                await notifyAllRelevantParties({
+                    lawyerId: firms[0].id,
+                    recipientPhone: firms[0].phone || null,
+                    message: `PayFast payment confirmed for ${firms[0].firm_name}. Your L3 Legal Suite account is now active.`
+                });
+            }
         }
         res.status(200).send('OK');
     } catch (err) {
@@ -1052,10 +1071,8 @@ app.post('/api/legal/clients', authenticateToken, async (req, res) => {
             'INSERT INTO clients (lawyer_id, full_name, email, phone, id_number) VALUES (?, ?, ?, ?, ?)',
             [req.user.id, fullName, email, phone, idNumber]
         );
-        if (phone) {
-            const welcomeMsg = `Dear ${fullName}, your client profile (#${result.insertId}) has been captured into the system by ${req.user.firmName}. Thank you for retaining our legal services.`;
-            await dispatchDualNotification(phone, welcomeMsg, req.user.id);
-        }
+        const welcomeMsg = `Dear ${fullName}, your client profile (#${result.insertId}) has been captured into the system by ${req.user.firmName}. Thank you for retaining our legal services.`;
+        await notifyAllRelevantParties({ lawyerId: req.user.id, recipientPhone: phone, message: welcomeMsg });
         res.status(201).json({ success: true, message: 'Client registered successfully with conflict screening completed.', clientId: result.insertId });
     } catch (err) {
         res.status(500).json({ error: 'Failed to create client record: ' + err.message });
@@ -1087,7 +1104,11 @@ app.post('/api/legal/matters', authenticateToken, async (req, res) => {
             'INSERT INTO matters (lawyer_id, client_id, case_number, title, court) VALUES (?, ?, ?, ?, ?)',
             [req.user.id, clientId, caseNumber || 'UNASSIGNED', title, court || 'High Court of South Africa']
         );
-        res.status(201).json({ success: true, message: 'Matter record created successfully.', matterId: result.insertId });
+        const [clientRows] = await pool.query('SELECT full_name, phone FROM clients WHERE id = ?', [clientId]);
+        const client = clientRows[0] || {};
+        const matterMsg = `Matter Update from ${req.user.firmName}: New matter #${result.insertId} ("${title}", Case: ${caseNumber || 'UNASSIGNED'}, ${court || 'High Court of South Africa'}) opened${client.full_name ? ` for ${client.full_name}` : ''}.`;
+        await notifyAllRelevantParties({ lawyerId: req.user.id, recipientPhone: client.phone, message: matterMsg });
+        res.status(201).json({ success: true, message: 'Matter record created successfully and notifications sent.', matterId: result.insertId });
     } catch (err) {
         res.status(500).json({ error: 'Failed to create matter: ' + err.message });
     }
@@ -1120,11 +1141,9 @@ app.post('/api/legal/appointments', authenticateToken, async (req, res) => {
             [req.user.id, clientId, matterId || null, dateTime, reason, fee || 0.00]
         );
         const [clientRows] = await pool.query('SELECT full_name, phone FROM clients WHERE id = ?', [clientId]);
-        if (clientRows.length > 0 && clientRows[0].phone) {
-            const client = clientRows[0];
-            const apptMsg = `Dear ${client.full_name}, appointment #${result.insertId} is scheduled on ${new Date(dateTime).toLocaleString()} at ${req.user.firmName} for: "${reason}".`;
-            await dispatchDualNotification(client.phone, apptMsg, req.user.id);
-        }
+        const client = clientRows[0] || {};
+        const apptMsg = `Dear ${client.full_name || 'Client'}, appointment #${result.insertId} is scheduled on ${new Date(dateTime).toLocaleString()} at ${req.user.firmName} for: "${reason}".`;
+        await notifyAllRelevantParties({ lawyerId: req.user.id, recipientPhone: client.phone, message: apptMsg });
         res.status(201).json({ success: true, message: 'Appointment saved successfully.', appointmentId: result.insertId });
     } catch (err) {
         res.status(500).json({ error: 'Failed to save appointment: ' + err.message });
@@ -1156,7 +1175,16 @@ app.post('/api/legal/documents', authenticateToken, async (req, res) => {
             'INSERT INTO documents (lawyer_id, matter_id, file_name, file_type, file_size, content_base64) VALUES (?, ?, ?, ?, ?, ?)',
             [req.user.id, matterId, fileName, fileType || 'application/pdf', fileSize || '1.0 MB', contentBase64]
         );
-        res.status(201).json({ success: true, message: 'Document uploaded successfully.', documentId: result.insertId });
+        const [matterRows] = await pool.query(`
+            SELECT matters.title, clients.full_name, clients.phone
+            FROM matters
+            LEFT JOIN clients ON matters.client_id = clients.id
+            WHERE matters.id = ? LIMIT 1
+        `, [matterId]);
+        const info = matterRows[0] || {};
+        const docMsg = `Document Vault Notice from ${req.user.firmName}: "${fileName}" (#${result.insertId}) was uploaded${info.title ? ` to matter "${info.title}"` : ''}.`;
+        await notifyAllRelevantParties({ lawyerId: req.user.id, recipientPhone: info.phone, message: docMsg });
+        res.status(201).json({ success: true, message: 'Document uploaded successfully and notifications sent.', documentId: result.insertId });
     } catch (err) {
         res.status(500).json({ error: 'Failed to upload document: ' + err.message });
     }
@@ -1182,7 +1210,7 @@ app.post('/api/legal/documents/send', authenticateToken, async (req, res) => {
         const msg = `Notice from ${req.user.firmName} [Ref:${dispatchRef}]: Document "${doc.file_name}" has been shared with you.`;
         if (channel === 'sms') await sendSmsApi(recipientPhone, msg, req.user.id);
         else if (channel === 'whatsapp') await sendWhatsAppMessage(recipientPhone, msg, req.user.id);
-        else await dispatchDualNotification(recipientPhone, msg, req.user.id);
+        else await notifyAllRelevantParties({ lawyerId: req.user.id, recipientPhone, message: msg });
         res.status(200).json({ success: true, message: `Document successfully dispatched to ${recipientPhone}.` });
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -1444,7 +1472,9 @@ app.post('/api/legal/hr/employees', authenticateToken, async (req, res) => {
                 department, employment_type, monthly_salary
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         `, [req.user.id, fullName, idNumber, email, phone, position, department, employmentType || 'Permanent', monthlySalary]);
-        res.status(201).json({ success: true, message: 'Employee added successfully.', employeeId: result.insertId });
+        const empMsg = `HR Notice from ${req.user.firmName}: Welcome ${fullName}! Your staff profile (#${result.insertId}) has been created for role "${position}" (${department}).`;
+        await notifyAllRelevantParties({ lawyerId: req.user.id, recipientPhone: phone, message: empMsg });
+        res.status(201).json({ success: true, message: 'Employee added successfully and notifications sent.', employeeId: result.insertId });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -1509,7 +1539,11 @@ app.post('/api/legal/hr/ir', authenticateToken, async (req, res) => {
                 lawyer_id, employee_id, incident_type, description, action_taken, status
             ) VALUES (?, ?, ?, ?, ?, ?)
         `, [req.user.id, employeeId, incidentType || 'Disciplinary', description, actionTaken, status || 'Open']);
-        res.status(201).json({ success: true, message: 'IR record created successfully.', logId: result.insertId });
+        const [empRows] = await pool.query('SELECT full_name, phone FROM hr_employees WHERE id = ? LIMIT 1', [employeeId]);
+        const emp = empRows[0] || {};
+        const irMsg = `HR IR Notice from ${req.user.firmName}: Record #${result.insertId} (${incidentType || 'Disciplinary'}, Status: ${status || 'Open'}) logged${emp.full_name ? ` for ${emp.full_name}` : ''}.`;
+        await notifyAllRelevantParties({ lawyerId: req.user.id, recipientPhone: emp.phone, message: irMsg });
+        res.status(201).json({ success: true, message: 'IR record created successfully and notifications sent.', logId: result.insertId });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -1561,12 +1595,10 @@ app.post('/api/legal/trust/deposit', authenticateToken, async (req, res) => {
             JOIN clients ON matters.client_id = clients.id  
             WHERE matters.id = ?
         `, [matterId]);
-        if (matterRows.length > 0 && matterRows[0].phone) {
-            const client = matterRows[0];
-            const trustMsg = `Dear ${client.full_name}, trust ledger #${result.insertId} updated with a ${transactionType} of R ${parseFloat(amount).toFixed(2)} at ${req.user.firmName}.`;
-            await dispatchDualNotification(client.phone, trustMsg, req.user.id);
-        }
-        res.status(201).json({ success: true, message: 'Trust ledger transaction posted successfully and client notified via Baileys & SMS.', ledgerId: result.insertId });
+        const client = matterRows[0] || {};
+        const trustMsg = `Dear ${client.full_name || 'Client'}, trust ledger #${result.insertId} updated with a ${transactionType} of R ${parseFloat(amount).toFixed(2)} at ${req.user.firmName}.`;
+        await notifyAllRelevantParties({ lawyerId: req.user.id, recipientPhone: client.phone, message: trustMsg });
+        res.status(201).json({ success: true, message: 'Trust ledger transaction posted successfully and notifications sent.', ledgerId: result.insertId });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -1600,7 +1632,16 @@ app.post('/api/legal/calendar', authenticateToken, async (req, res) => {
             'INSERT INTO court_deadlines (lawyer_id, matter_id, title, court_rule, service_date, days_count, due_date) VALUES (?, ?, ?, ?, ?, ?, ?)',
             [req.user.id, matterId, title || 'Filing Deadline', courtRule || 'High Court Rule 30', serviceDate, daysCount, dueDate]
         );
-        res.status(201).json({ success: true, message: 'Court deadline scheduled successfully.', deadlineId: result.insertId, calculatedDueDate: dueDate });
+        const [matterRows] = await pool.query(`
+            SELECT matters.title, clients.full_name, clients.phone
+            FROM matters
+            LEFT JOIN clients ON matters.client_id = clients.id
+            WHERE matters.id = ? LIMIT 1
+        `, [matterId]);
+        const info = matterRows[0] || {};
+        const calMsg = `Court Calendar Notice from ${req.user.firmName}: "${title || 'Filing Deadline'}" (#${result.insertId}, ${courtRule || 'High Court Rule 30'}) due on ${dueDate}.`;
+        await notifyAllRelevantParties({ lawyerId: req.user.id, recipientPhone: info.phone, message: calMsg });
+        res.status(201).json({ success: true, message: 'Court deadline scheduled successfully and notifications sent.', deadlineId: result.insertId, calculatedDueDate: dueDate });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -1620,7 +1661,19 @@ app.post('/api/legal/ai/analyze', authenticateToken, async (req, res) => {
             'INSERT INTO documents (lawyer_id, matter_id, file_name, file_type, file_size, content_base64) VALUES (?, ?, ?, ?, ?, ?)',
             [req.user.id, matterId, fileName, 'text/plain', '2.0 KB', base64Output]
         );
-        res.status(200).json({ success: true, message: 'AI Legal Engine executed and saved to vault.', output });
+        const [matterRows] = await pool.query(`
+            SELECT matters.title, clients.phone
+            FROM matters
+            LEFT JOIN clients ON matters.client_id = clients.id
+            WHERE matters.id = ? LIMIT 1
+        `, [matterId]);
+        const info = matterRows[0] || {};
+        await notifyAllRelevantParties({
+            lawyerId: req.user.id,
+            recipientPhone: info.phone,
+            message: `AI Legal Engine Notice from ${req.user.firmName}: Analysis "${fileName}" generated and saved to vault.`
+        });
+        res.status(200).json({ success: true, message: 'AI Legal Engine executed, saved to vault, and notifications sent.', output });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
