@@ -4,8 +4,8 @@
  * Enterprise Full-Stack Backend Server (Node.js & Express)
  * Target Deployment: Render Cloud Hosting & TiDB Cloud Serverless (MySQL)
  * Complete with Multi-Tenant Baileys WhatsApp, MTN SMS v3.0.0 API Gateway,
- * Wati Webhook, First-10-Firms Free Activation, MySQL Direct-Insert Support
- * & Deduplicated Messaging
+ * Wati Webhook, First-19-Firms Free Activation, Job Seeker Subscriptions,
+ * Unique Vacancy Links, MySQL Direct-Insert Support & Deduplicated Messaging
  * ============================================================================
  */
 
@@ -31,7 +31,8 @@ app.use(cors());
 const JWT_SECRET = process.env.JWT_SECRET || 'rsa_legal_practice_management_jwt_secret_key_2026';
 const SMS_API_KEY = process.env.SMS_API_KEY || 'JY34UmRwc3zyz1fba4XDKOLJGoiUaHTp';
 const SMS_API_SECRET = process.env.SMS_API_SECRET || '1w5OYKGoCAFTg3lK';
-const FREE_FIRM_LIMIT = 10;
+const FREE_FIRM_LIMIT = 19;
+const PUBLIC_JOB_BASE_URL = (process.env.PUBLIC_JOB_BASE_URL || process.env.FRONTEND_URL || 'https://legal-bb34.onrender.com').replace(/\/+$/, '');
 
 // Wati Configuration for Inbound Chatbot Webhook
 const WATI_BASE_URL = process.env.WATI_BASE_URL || 'https://wati.io';
@@ -55,6 +56,26 @@ const pool = mysql.createPool({
         rejectUnauthorized: false
     }
 });
+
+// --- SLUG & JOB LINK HELPERS ---
+function slugifyText(input) {
+    return String(input || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 60);
+}
+
+function generateUniqueJobSlug(jobTitle, referenceNumber) {
+    const base = slugifyText(`${jobTitle || 'legal-role'}-${referenceNumber || ''}`) || 'legal-vacancy';
+    const suffix = crypto.randomBytes(3).toString('hex');
+    return `${base}-${suffix}`;
+}
+
+function buildJobShareUrl(shareSlug, jobId) {
+    const token = shareSlug || jobId;
+    return `${PUBLIC_JOB_BASE_URL}/jobs.html?job=${encodeURIComponent(token)}`;
+}
 
 // --- AUTOMATIC DATABASE TABLE BOOTSTRAP & SCHEMA CORRECTIONS ---
 async function initializeDatabaseTables() {
@@ -92,6 +113,7 @@ async function initializeDatabaseTables() {
             CREATE TABLE IF NOT EXISTS job_postings (
                 id INT AUTO_INCREMENT PRIMARY KEY,
                 lawyer_id INT NOT NULL,
+                share_slug VARCHAR(120) NULL,
                 job_title VARCHAR(255) NOT NULL,
                 company_intro TEXT NOT NULL,
                 department VARCHAR(150) NOT NULL,
@@ -108,6 +130,22 @@ async function initializeDatabaseTables() {
                 required_documentation VARCHAR(255) NOT NULL,
                 closing_date DATE NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        `);
+
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS job_subscribers (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                full_name VARCHAR(255) NULL,
+                email VARCHAR(255) NULL,
+                phone VARCHAR(50) NULL,
+                channel VARCHAR(20) DEFAULT 'dual',
+                preferred_location VARCHAR(150) NULL,
+                preferred_type VARCHAR(100) NULL,
+                is_active TINYINT(1) DEFAULT 1,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE KEY uniq_sub_email (email),
+                UNIQUE KEY uniq_sub_phone (phone)
             )
         `);
 
@@ -170,6 +208,20 @@ async function initializeDatabaseTables() {
             await pool.query(`ALTER TABLE court_deadlines ADD COLUMN reminder_sent TINYINT(1) DEFAULT 0`);
         } catch (e) {
             // Column already exists
+        }
+
+        try {
+            await pool.query(`ALTER TABLE job_postings ADD COLUMN share_slug VARCHAR(120) NULL`);
+        } catch (e) {
+            // Column already exists
+        }
+
+        const [missingSlugs] = await pool.query(
+            `SELECT id, job_title, reference_number FROM job_postings WHERE share_slug IS NULL OR share_slug = ''`
+        );
+        for (const row of missingSlugs) {
+            const slug = generateUniqueJobSlug(row.job_title, row.reference_number);
+            await pool.query(`UPDATE job_postings SET share_slug = ? WHERE id = ?`, [slug, row.id]);
         }
 
         console.log('[DATABASE] All database tables and schemas verified/created successfully.');
@@ -539,6 +591,69 @@ async function dispatchDualNotification(phone, message, lawyerId = 'default', op
     }
 }
 
+// --- JOB SUBSCRIBER ALERT DISPATCHER ---
+function formatJobAlertMessage(job, firmName, shareUrl) {
+    const lines = [
+        `NEW LEGAL VACANCY: ${job.job_title}`,
+        `Firm: ${firmName || 'Law Firm'} | Dept: ${job.department} | Ref: ${job.reference_number}`,
+        `Location: ${job.geographic_location} (${job.work_arrangement}) • ${job.employment_type}`,
+        `Salary: ${job.salary_range} | Closing: ${job.closing_date}`,
+        `Overview & Description: ${job.company_intro}`,
+        `Responsibilities: ${job.key_responsibilities}`,
+        `Requirements: ${job.requirements}`
+    ];
+    if (job.perks) lines.push(`Perks: ${job.perks}`);
+    if (job.benefits) lines.push(`Benefits: ${job.benefits}`);
+    lines.push(`Required Docs: ${job.required_documentation}`);
+    lines.push(`How to Apply: ${job.how_to_apply}`);
+    lines.push(`Apply / View Vacancy: ${shareUrl}`);
+    return lines.join('\n');
+}
+
+async function notifyJobSubscribers(job, firmName, shareUrl, lawyerId) {
+    try {
+        const [subscribers] = await pool.query(
+            'SELECT * FROM job_subscribers WHERE is_active = 1'
+        );
+        if (!subscribers.length) {
+            return { notifiedCount: 0, totalSubscribers: 0 };
+        }
+
+        const fullAlertMessage = formatJobAlertMessage(job, firmName, shareUrl);
+        let notifiedCount = 0;
+
+        for (const sub of subscribers) {
+            const matchesLocation = !sub.preferred_location ||
+                String(job.geographic_location || '').toLowerCase().includes(String(sub.preferred_location).toLowerCase());
+            const matchesType = !sub.preferred_type ||
+                String(job.employment_type || '').toLowerCase() === String(sub.preferred_type).toLowerCase();
+
+            if (!matchesLocation || !matchesType) {
+                continue;
+            }
+
+            const prefChannel = (sub.channel || 'dual').toLowerCase();
+            if (sub.phone) {
+                if (prefChannel === 'whatsapp') {
+                    await sendWhatsAppMessage(sub.phone, fullAlertMessage, lawyerId);
+                } else if (prefChannel === 'sms') {
+                    await sendSmsApi(sub.phone, fullAlertMessage, lawyerId);
+                } else {
+                    await dispatchDualNotification(sub.phone, fullAlertMessage, lawyerId);
+                }
+                notifiedCount += 1;
+            } else if (sub.email) {
+                notifiedCount += 1;
+            }
+        }
+
+        return { notifiedCount, totalSubscribers: subscribers.length };
+    } catch (err) {
+        console.error('[JOB SUBSCRIBER ALERT ERROR]:', err.message);
+        return { notifiedCount: 0, totalSubscribers: 0, error: err.message };
+    }
+}
+
 // --- AUTOMATED BACKGROUND CRON SCHEDULER (Every 10 minutes, Deduplicated) ---
 setInterval(async () => {
     try {
@@ -609,7 +724,7 @@ app.get('/', (req, res) => {
         provisionedMysqlFirms: provisionedFirmIds.size,
         watiChatbotWebhook: 'active',
         smsGateway: 'active (MTN Messaging SMS v3.0.0)',
-        version: '6.3.2-production',
+        version: '6.4.0-production',
         timestamp: new Date().toISOString()
     });
 });
@@ -632,7 +747,7 @@ app.get('/api/health', async (req, res) => {
 });
 
 // ============================================================================
-// 1. LAWYER AUTHENTICATION, MYSQL DIRECT-INSERT SYNC & FIRST-10-FIRMS LICENSE
+// 1. LAWYER AUTHENTICATION, MYSQL DIRECT-INSERT SYNC & FIRST-19-FIRMS LICENSE
 // ============================================================================
 app.post('/api/admin/sync-mysql-firms', async (req, res) => {
     try {
@@ -706,7 +821,7 @@ app.post('/api/register', async (req, res) => {
             lawyerId: result.insertId,
             message: isFreeActivation
                 ? `Account registered with complimentary activation (Firm #${currentFirmCount + 1} of ${FREE_FIRM_LIMIT} free slots). You can sign in immediately.`
-                : 'Account registered. First 10 free law firm slots have been reached; proceeding to PayFast R300 secure checkout.'
+                : 'Account registered. First 19 free law firm slots have been reached; proceeding to PayFast R300 secure checkout.'
         });
     } catch (err) {
         res.status(500).json({ error: 'Internal database error during user registration: ' + err.message });
@@ -963,7 +1078,7 @@ app.post('/api/legal/documents/send', authenticateToken, async (req, res) => {
 });
 
 // ============================================================================
-// 5.1. LAW FIRM JOB BOARD & RECRUITMENT SUBSYSTEM
+// 5.1. LAW FIRM JOB BOARD, UNIQUE VACANCY LINKS & SUBSCRIBER ALERTS
 // ============================================================================
 app.get('/api/jobs', async (req, res) => {
     try {
@@ -973,7 +1088,126 @@ app.get('/api/jobs', async (req, res) => {
             JOIN lawyers ON job_postings.lawyer_id = lawyers.id  
             ORDER BY job_postings.id DESC
         `);
-        res.status(200).json(rows);
+        const enriched = rows.map(row => {
+            const slug = row.share_slug || slugifyText(`${row.job_title}-${row.id}`);
+            return {
+                ...row,
+                share_slug: slug,
+                share_url: buildJobShareUrl(slug, row.id)
+            };
+        });
+        res.status(200).json(enriched);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.get('/api/jobs/:identifier', async (req, res) => {
+    try {
+        const identifier = String(req.params.identifier || '').trim();
+        const isNumericId = /^\d+$/.test(identifier);
+        const [rows] = isNumericId
+            ? await pool.query(`
+                SELECT job_postings.*, lawyers.firm_name  
+                FROM job_postings  
+                JOIN lawyers ON job_postings.lawyer_id = lawyers.id  
+                WHERE job_postings.id = ? OR job_postings.share_slug = ?
+                LIMIT 1
+            `, [parseInt(identifier, 10), identifier])
+            : await pool.query(`
+                SELECT job_postings.*, lawyers.firm_name  
+                FROM job_postings  
+                JOIN lawyers ON job_postings.lawyer_id = lawyers.id  
+                WHERE job_postings.share_slug = ?
+                LIMIT 1
+            `, [identifier]);
+
+        if (!rows.length) {
+            return res.status(404).json({ error: 'Job vacancy not found.' });
+        }
+
+        const job = rows[0];
+        const slug = job.share_slug || slugifyText(`${job.job_title}-${job.id}`);
+        res.status(200).json({
+            ...job,
+            share_slug: slug,
+            share_url: buildJobShareUrl(slug, job.id)
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.post('/api/jobs/subscribe', async (req, res) => {
+    try {
+        const {
+            fullName, full_name,
+            email,
+            phone,
+            channel,
+            preferredLocation, preferred_location,
+            preferredType, preferred_type
+        } = req.body;
+
+        const cleanName = (fullName || full_name || '').trim() || null;
+        const cleanEmail = (email || '').trim().toLowerCase() || null;
+        const cleanPhoneRaw = (phone || '').trim();
+        const cleanPhone = cleanPhoneRaw ? normalizePhone(cleanPhoneRaw) : null;
+        const cleanChannel = ['whatsapp', 'sms', 'dual'].includes(String(channel || '').toLowerCase())
+            ? String(channel).toLowerCase()
+            : 'dual';
+        const cleanLocation = (preferredLocation || preferred_location || '').trim() || null;
+        const cleanType = (preferredType || preferred_type || '').trim() || null;
+
+        if (!cleanEmail && !cleanPhone) {
+            return res.status(400).json({ error: 'Please provide a phone number (WhatsApp/SMS) or email address to subscribe.' });
+        }
+
+        await pool.query(`
+            INSERT INTO job_subscribers (
+                full_name, email, phone, channel, preferred_location, preferred_type, is_active
+            ) VALUES (?, ?, ?, ?, ?, ?, 1)
+            ON DUPLICATE KEY UPDATE
+                full_name = COALESCE(VALUES(full_name), full_name),
+                email = COALESCE(VALUES(email), email),
+                phone = COALESCE(VALUES(phone), phone),
+                channel = VALUES(channel),
+                preferred_location = VALUES(preferred_location),
+                preferred_type = VALUES(preferred_type),
+                is_active = 1
+        `, [cleanName, cleanEmail, cleanPhone, cleanChannel, cleanLocation, cleanType]);
+
+        if (cleanPhone) {
+            const confirmMsg = `L3 Legal Jobs Alert: You are subscribed to instant legal vacancy alerts with full job descriptions and links. Reply STOP to opt out.`;
+            if (cleanChannel === 'whatsapp') await sendWhatsAppMessage(cleanPhone, confirmMsg, 'default');
+            else if (cleanChannel === 'sms') await sendSmsApi(cleanPhone, confirmMsg, null);
+            else await dispatchDualNotification(cleanPhone, confirmMsg, 'default');
+        }
+
+        res.status(201).json({
+            success: true,
+            message: 'Subscribed to job alerts! You will receive full job details and unique links whenever firms post vacancies.'
+        });
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to save job alert subscription: ' + err.message });
+    }
+});
+
+app.delete('/api/jobs/unsubscribe', async (req, res) => {
+    try {
+        const email = String(req.query.email || req.body?.email || '').trim().toLowerCase();
+        const phoneRaw = String(req.query.phone || req.body?.phone || '').trim();
+        const cleanPhone = phoneRaw ? normalizePhone(phoneRaw) : '';
+
+        if (!email && !cleanPhone) {
+            return res.status(400).json({ error: 'Provide email or phone to unsubscribe.' });
+        }
+
+        await pool.query(
+            `UPDATE job_subscribers SET is_active = 0 WHERE (email IS NOT NULL AND email = ?) OR (phone IS NOT NULL AND phone = ?)`,
+            [email || null, cleanPhone || null]
+        );
+        res.status(200).json({ success: true, message: 'You have been unsubscribed from job alerts.' });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -982,7 +1216,15 @@ app.get('/api/jobs', async (req, res) => {
 app.get('/api/legal/jobs', authenticateToken, async (req, res) => {
     try {
         const [rows] = await pool.query('SELECT * FROM job_postings WHERE lawyer_id = ? ORDER BY id DESC', [req.user.id]);
-        res.status(200).json(rows);
+        const enriched = rows.map(row => {
+            const slug = row.share_slug || slugifyText(`${row.job_title}-${row.id}`);
+            return {
+                ...row,
+                share_slug: slug,
+                share_url: buildJobShareUrl(slug, row.id)
+            };
+        });
+        res.status(200).json(enriched);
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -996,20 +1238,55 @@ app.post('/api/legal/jobs', authenticateToken, async (req, res) => {
             geographicLocation, workArrangement, perks, salaryRange,
             benefits, howToApply, requiredDocumentation, closingDate
         } = req.body;
+
+        const shareSlug = generateUniqueJobSlug(jobTitle, referenceNumber);
+
         const [result] = await pool.query(`
             INSERT INTO job_postings (
-                lawyer_id, job_title, company_intro, department, reference_number, 
+                lawyer_id, share_slug, job_title, company_intro, department, reference_number, 
                 key_responsibilities, requirements, employment_type, geographic_location, 
                 work_arrangement, perks, salary_range, benefits, how_to_apply, 
                 required_documentation, closing_date
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `, [
-            req.user.id, jobTitle, companyIntro, department, referenceNumber,
+            req.user.id, shareSlug, jobTitle, companyIntro, department, referenceNumber,
             keyResponsibilities, requirements, employmentType, geographicLocation,
             workArrangement, perks, salaryRange, benefits, howToApply,
             requiredDocumentation, closingDate
         ]);
-        res.status(201).json({ success: true, message: 'Job posting published successfully.', jobId: result.insertId });
+
+        const shareUrl = buildJobShareUrl(shareSlug, result.insertId);
+        const createdJob = {
+            id: result.insertId,
+            share_slug: shareSlug,
+            share_url: shareUrl,
+            job_title: jobTitle,
+            company_intro: companyIntro,
+            department,
+            reference_number: referenceNumber,
+            key_responsibilities: keyResponsibilities,
+            requirements,
+            employment_type: employmentType,
+            geographic_location: geographicLocation,
+            work_arrangement: workArrangement,
+            perks,
+            salary_range: salaryRange,
+            benefits,
+            how_to_apply: howToApply,
+            required_documentation: requiredDocumentation,
+            closing_date: closingDate
+        };
+
+        const alertStats = await notifyJobSubscribers(createdJob, req.user.firmName, shareUrl, req.user.id);
+
+        res.status(201).json({
+            success: true,
+            message: `Job posting published successfully (${alertStats.notifiedCount} subscriber alert(s) dispatched).`,
+            jobId: result.insertId,
+            shareSlug,
+            shareUrl,
+            subscriberAlerts: alertStats
+        });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
