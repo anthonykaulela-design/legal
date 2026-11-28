@@ -6,7 +6,7 @@
  * Complete with Multi-Tenant Baileys WhatsApp, MTN SMS v3.0.0 API Gateway,
  * Wati Webhook, Job Seeker Subscriptions, Unique Vacancy Links,
  * Firm-Linked Sender Routing, Full Event Notifications,
- * MySQL Direct-Insert Support & Deduplicated Messaging
+ * Expired Vacancy Filtering, MySQL Direct-Insert Support & Deduplicated Messaging
  * ============================================================================
  */
 
@@ -33,7 +33,10 @@ const JWT_SECRET = process.env.JWT_SECRET || 'rsa_legal_practice_management_jwt_
 const SMS_API_KEY = process.env.SMS_API_KEY || 'JY34UmRwc3zyz1fba4XDKOLJGoiUaHTp';
 const SMS_API_SECRET = process.env.SMS_API_SECRET || '1w5OYKGoCAFTg3lK';
 const FREE_FIRM_LIMIT = 19;
-const PUBLIC_JOB_BASE_URL = (process.env.PUBLIC_JOB_BASE_URL || process.env.FRONTEND_URL || 'https://legal-bb34.onrender.com').replace(/\/+$/, '');
+const PUBLIC_JOB_BASE_URL = (
+    process.env.PUBLIC_JOB_BASE_URL ||
+    'https://small-king-6969.tebogoanthony455.workers.dev'
+).replace(/\/+$/, '');
 
 // Wati Configuration for Inbound Chatbot Webhook
 const WATI_BASE_URL = process.env.WATI_BASE_URL || 'https://wati.io';
@@ -58,7 +61,7 @@ const pool = mysql.createPool({
     }
 });
 
-// --- SLUG & JOB LINK HELPERS ---
+// --- SLUG, EXPIRY & JOB LINK HELPERS ---
 function slugifyText(input) {
     return String(input || '')
         .toLowerCase()
@@ -76,6 +79,16 @@ function generateUniqueJobSlug(jobTitle, referenceNumber) {
 function buildJobShareUrl(shareSlug, jobId) {
     const token = shareSlug || jobId;
     return `${PUBLIC_JOB_BASE_URL}/jobs.html?job=${encodeURIComponent(token)}`;
+}
+
+function isVacancyExpired(closingDate) {
+    if (!closingDate) return false;
+    const raw = String(closingDate).slice(0, 10);
+    const parts = raw.split('-').map(Number);
+    if (parts.length !== 3 || parts.some(isNaN)) return false;
+
+    const closingEndOfDay = new Date(parts[0], parts[1] - 1, parts[2], 23, 59, 59, 999);
+    return Date.now() > closingEndOfDay.getTime();
 }
 
 // --- AUTOMATIC DATABASE TABLE BOOTSTRAP & SCHEMA CORRECTIONS ---
@@ -807,13 +820,24 @@ function auditLogger(req, res, next) {
 
 app.use(auditLogger);
 
-// --- SERVE JOBS BOARD PAGE ---
+// --- SERVE OR REDIRECT JOBS BOARD ROUTES TO FRONTEND ---
+app.get('/jobs.html', (req, res) => {
+    const htmlPath = path.join(__dirname, 'jobs.html');
+    if (fs.existsSync(htmlPath)) {
+        return res.sendFile(htmlPath);
+    }
+    const queryString = req.originalUrl.includes('?')
+        ? req.originalUrl.slice(req.originalUrl.indexOf('?'))
+        : '';
+    return res.redirect(302, `${PUBLIC_JOB_BASE_URL}/jobs.html${queryString}`);
+});
+
 app.get('/jobs', (req, res) => {
     const htmlPath = path.join(__dirname, 'jobs.html');
     if (fs.existsSync(htmlPath)) {
         return res.sendFile(htmlPath);
     }
-    return res.status(404).json({ error: 'jobs.html not found on server.' });
+    return res.redirect(302, `${PUBLIC_JOB_BASE_URL}/jobs.html`);
 });
 
 app.get('/jobs/:slug', (req, res) => {
@@ -821,7 +845,7 @@ app.get('/jobs/:slug', (req, res) => {
     if (fs.existsSync(htmlPath)) {
         return res.sendFile(htmlPath);
     }
-    return res.status(404).json({ error: 'jobs.html not found on server.' });
+    return res.redirect(302, `${PUBLIC_JOB_BASE_URL}/jobs.html?job=${encodeURIComponent(req.params.slug)}`);
 });
 
 // --- HEALTH CHECK & DIAGNOSTICS ENDPOINTS ---
@@ -832,13 +856,14 @@ app.get('/', (req, res) => {
     res.status(200).json({
         status: 'online',
         system: 'L3 Legal Practice Management Suite & Enterprise POS',
+        frontendBaseUrl: PUBLIC_JOB_BASE_URL,
         baileysSocket: connectedTenants.length > 0 ? `connected (${connectedTenants.length} tenant(s))` : 'multi-tenant ready',
         activeWhatsAppTenants: connectedTenants,
         freeFirmQuota: FREE_FIRM_LIMIT,
         provisionedMysqlFirms: provisionedFirmIds.size,
         watiChatbotWebhook: 'active',
         smsGateway: 'active (MTN Messaging SMS v3.0.0)',
-        version: '6.6.0-production',
+        version: '6.6.2-production',
         timestamp: new Date().toISOString()
     });
 });
@@ -1226,16 +1251,19 @@ app.get('/api/jobs', async (req, res) => {
             SELECT job_postings.*, lawyers.firm_name  
             FROM job_postings  
             LEFT JOIN lawyers ON job_postings.lawyer_id = lawyers.id  
+            WHERE closing_date >= CURDATE()
             ORDER BY job_postings.id DESC
         `);
-        const enriched = rows.map(row => {
-            const slug = row.share_slug || slugifyText(`${row.job_title}-${row.id}`);
-            return {
-                ...row,
-                share_slug: slug,
-                share_url: buildJobShareUrl(slug, row.id)
-            };
-        });
+        const enriched = rows
+            .filter(row => !isVacancyExpired(row.closing_date))
+            .map(row => {
+                const slug = row.share_slug || slugifyText(`${row.job_title}-${row.id}`);
+                return {
+                    ...row,
+                    share_slug: slug,
+                    share_url: buildJobShareUrl(slug, row.id)
+                };
+            });
         res.status(200).json(enriched);
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -1252,7 +1280,8 @@ app.get('/api/jobs/:identifier', async (req, res) => {
                 SELECT job_postings.*, lawyers.firm_name  
                 FROM job_postings  
                 LEFT JOIN lawyers ON job_postings.lawyer_id = lawyers.id  
-                WHERE job_postings.id = ? OR job_postings.share_slug = ?
+                WHERE (job_postings.id = ? OR job_postings.share_slug = ?)
+                  AND job_postings.closing_date >= CURDATE()
                 LIMIT 1
             `, [parseInt(identifier, 10), identifier])
             : await pool.query(`
@@ -1260,11 +1289,12 @@ app.get('/api/jobs/:identifier', async (req, res) => {
                 FROM job_postings  
                 LEFT JOIN lawyers ON job_postings.lawyer_id = lawyers.id  
                 WHERE job_postings.share_slug = ?
+                  AND job_postings.closing_date >= CURDATE()
                 LIMIT 1
             `, [identifier]);
 
-        if (!rows.length) {
-            return res.status(404).json({ error: 'Job vacancy not found.' });
+        if (!rows.length || isVacancyExpired(rows[0].closing_date)) {
+            return res.status(404).json({ error: 'Job vacancy not found or closing date has passed.' });
         }
 
         const job = rows[0];
