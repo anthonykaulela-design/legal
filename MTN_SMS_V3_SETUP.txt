@@ -1,0 +1,31 @@
+MTN SMS v3 API - Render configuration
+======================================
+
+The backend has been updated to use the official MTN SMS v3 API contract.
+
+Required Render environment variables:
+
+SMS_API_KEY       = Consumer key/client ID for the MTN app
+SMS_API_SECRET   = Consumer secret for the MTN app
+MTN_SERVICE_CODE = Service code provisioned/approved by MTN for this application
+JWT_SECRET       = A long, unique random secret used by the application
+
+Optional:
+MTN_SENDER_ADDRESS = Approved alphanumeric sender address. If configured, MTN's
+                     SMS v3 specification requires this value to match
+                     MTN_SERVICE_CODE. Leave unset unless MTN has approved it.
+MTN_BASE_URL       = Defaults to https://api.mtn.com/v3/sms
+MTN_SMS_ENDPOINT   = Defaults to /messages/sms/outbound
+MTN_TOKEN_URL      = Defaults to
+                     https://api.mtn.com/v1/oauth/access_token/accesstoken?grant_type=client_credentials
+
+Important:
+- Do not put credentials in source code or commit them to Git.
+- The MTN serviceCode is mandatory; it is not the firm's mobile number.
+- Recipient numbers are submitted in South African international format (27...)
+- HTTP 200 / statusCode 0000 means MTN accepted the submission; it does not prove
+  delivery to the handset. A delivery receipt integration is needed to confirm delivery.
+- If MTN returns a four-character statusCode such as 4000, that is MTN's canonical
+  application code, not an HTTP status. Retain statusMessage, supportMessage,
+  transactionId, and the HTTP status from Render logs when contacting MTN.
+- Rotate the MTN credentials that were present in the previously uploaded source.
