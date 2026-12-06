@@ -20,7 +20,14 @@ const pino = require('pino');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason } = require('@whiskeysockets/baileys');
+const baileys = require('@whiskeysockets/baileys');
+const {
+    default: makeWASocket,
+    useMultiFileAuthState,
+    fetchLatestBaileysVersion,
+    DisconnectReason
+} = baileys;
+const fetchLatestWaWebVersion = baileys.fetchLatestWaWebVersion || null;
 
 // --- APPLICATION INITIALIZATION & CONFIGURATION ---
 const app = express();
@@ -244,10 +251,10 @@ async function initializeDatabaseTables() {
     }
 }
 
-// --- MULTI-TENANT BAILEYS MESSAGING SOCKET MANAGER (ON-DEMAND & RATE-LIMITED) ---
+// --- MULTI-TENANT BAILEYS MESSAGING SOCKET MANAGER (ON-DEMAND & VERSION-RESOLVED) ---
 const whatsappSessions = new Map();
 const BASE_AUTH_DIR = path.join(__dirname, 'auth_session_store');
-const MAX_CONCURRENT_SOCKETS = 3;
+const MAX_CONCURRENT_SOCKETS = 10;
 
 function getOrCreateTenantSession(lawyerId) {
     const key = String(lawyerId || 'default');
@@ -270,6 +277,32 @@ function getActiveOrConnectingCount() {
         if (s.connecting || s.sock) count += 1;
     }
     return count;
+}
+
+async function resolveWhatsAppVersion(tenantKey) {
+    if (typeof fetchLatestWaWebVersion === 'function') {
+        try {
+            const live = await fetchLatestWaWebVersion({});
+            if (Array.isArray(live?.version) && live.version.length === 3) {
+                console.log(`[BAILEYS SOCKET][Tenant ${tenantKey}] Resolved live WA Web version ${live.version.join('.')}`);
+                return live.version;
+            }
+        } catch (err) {
+            console.warn(`[BAILEYS SOCKET][Tenant ${tenantKey}] fetchLatestWaWebVersion failed:`, err.message);
+        }
+    }
+
+    try {
+        const repo = await fetchLatestBaileysVersion();
+        if (Array.isArray(repo?.version) && repo.version.length === 3) {
+            console.log(`[BAILEYS SOCKET][Tenant ${tenantKey}] Using Baileys version ${repo.version.join('.')} (isLatest=${!!repo.isLatest})`);
+            return repo.version;
+        }
+    } catch (err) {
+        console.warn(`[BAILEYS SOCKET][Tenant ${tenantKey}] fetchLatestBaileysVersion failed:`, err.message);
+    }
+
+    return undefined;
 }
 
 async function resetTenantAuthSession(lawyerId) {
@@ -299,7 +332,7 @@ async function resetTenantAuthSession(lawyerId) {
 }
 
 async function connectMessagingSocket(lawyerId = 'default', options = {}) {
-    const { waitForQrMs = 5000 } = options;
+    const { waitForQrMs = 15000 } = options;
     const key = String(lawyerId || 'default');
     const session = getOrCreateTenantSession(key);
 
@@ -311,7 +344,7 @@ async function connectMessagingSocket(lawyerId = 'default', options = {}) {
             await new Promise((resolve) => {
                 const start = Date.now();
                 const iv = setInterval(() => {
-                    if (session.qr || session.sock?.user || Date.now() - start >= waitForQrMs) {
+                    if (session.qr || session.sock?.user || !session.connecting || Date.now() - start >= waitForQrMs) {
                         clearInterval(iv);
                         resolve();
                     }
@@ -334,19 +367,26 @@ async function connectMessagingSocket(lawyerId = 'default', options = {}) {
         fs.mkdirSync(authDir, { recursive: true });
 
         const { state, saveCreds } = await useMultiFileAuthState(authDir);
-        const sock = makeWASocket({
+        const version = await resolveWhatsAppVersion(key);
+
+        const socketConfig = {
             auth: state,
             printQRInTerminal: false,
-            browser: ['L3 Legal Suite', 'Chrome', '120.0.0'],
+            browser: ['L3 Legal Suite', 'Chrome', '145.0.0'],
             logger: pino({ level: 'silent' })
-        });
+        };
+        if (version) {
+            socketConfig.version = version;
+        }
 
+        const sock = makeWASocket(socketConfig);
         session.sock = sock;
 
         sock.ev.on('connection.update', async (update) => {
             const { connection, lastDisconnect, qr } = update;
             if (qr) {
                 session.qr = qr;
+                session.connecting = false;
                 session.reconnectAttempts = 0;
                 console.log(`[BAILEYS SOCKET][Tenant ${key}] QR Code ready.`);
             }
@@ -377,17 +417,17 @@ async function connectMessagingSocket(lawyerId = 'default', options = {}) {
                 }
 
                 session.reconnectAttempts += 1;
-                if (session.reconnectAttempts > 5) {
+                if (session.reconnectAttempts > 4) {
                     console.warn(`[BAILEYS SOCKET][Tenant ${key}] Max reconnect attempts reached (${session.lastError}). Pausing auto-retry.`);
                     return;
                 }
 
-                const delayMs = Math.min(30000, 4000 * session.reconnectAttempts);
+                const delayMs = Math.min(30000, 6000 * session.reconnectAttempts);
                 console.log(`[BAILEYS SOCKET][Tenant ${key}] Closed (${session.lastError}). Retry #${session.reconnectAttempts} in ${delayMs}ms.`);
                 if (!session.reconnectTimer) {
                     session.reconnectTimer = setTimeout(() => {
                         session.reconnectTimer = null;
-                        connectMessagingSocket(key);
+                        connectMessagingSocket(key, { waitForQrMs: 0 });
                     }, delayMs);
                 }
             }
@@ -399,7 +439,7 @@ async function connectMessagingSocket(lawyerId = 'default', options = {}) {
             await new Promise((resolve) => {
                 const start = Date.now();
                 const iv = setInterval(() => {
-                    if (session.qr || session.sock?.user || !session.connecting || Date.now() - start >= waitForQrMs) {
+                    if (session.qr || session.sock?.user || session.lastError || (!session.connecting && !session.sock) || Date.now() - start >= waitForQrMs) {
                         clearInterval(iv);
                         resolve();
                     }
@@ -930,7 +970,7 @@ app.get('/', (req, res) => {
         provisionedMysqlFirms: provisionedFirmIds.size,
         watiChatbotWebhook: 'active',
         smsGateway: 'active (MTN Messaging SMS v3.0.0)',
-        version: '6.6.3-production',
+        version: '6.6.4-production',
         timestamp: new Date().toISOString()
     });
 });
@@ -1810,7 +1850,7 @@ app.get('/api/legal/whatsapp/qr', authenticateToken, async (req, res) => {
         if (req.query.reset === '1' || req.query.force === '1') {
             await resetTenantAuthSession(req.user.id);
         }
-        const session = await connectMessagingSocket(req.user.id, { waitForQrMs: 5000 });
+        const session = await connectMessagingSocket(req.user.id, { waitForQrMs: 15000 });
         res.status(200).json({
             tenantId: req.user.id,
             connected: !!session?.sock?.user,
