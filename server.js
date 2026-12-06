@@ -3,10 +3,10 @@
  * L3 LEGAL PRACTICE MANAGEMENT & ENTERPRISE POS SUITE
  * Enterprise Full-Stack Backend Server (Node.js & Express)
  * Target Deployment: Render Cloud Hosting & TiDB Cloud Serverless (MySQL)
- * Complete with Multi-Tenant Baileys WhatsApp, MTN SMS v3.0.0 API Gateway,
+ * Complete with On-Demand Multi-Tenant Baileys WhatsApp, MTN SMS v3.0.0 API Gateway,
  * Wati Webhook, Job Seeker Subscriptions, Unique Vacancy Links,
  * Firm-Linked Sender Routing, Full Event Notifications,
- * Expired Vacancy Filtering, MySQL Direct-Insert Support & Deduplicated Messaging
+ * Expired Vacancy Filtering & Deduplicated Messaging
  * ============================================================================
  */
 
@@ -244,9 +244,10 @@ async function initializeDatabaseTables() {
     }
 }
 
-// --- MULTI-TENANT BAILEYS MESSAGING SOCKET MANAGER ---
+// --- MULTI-TENANT BAILEYS MESSAGING SOCKET MANAGER (ON-DEMAND & RATE-LIMITED) ---
 const whatsappSessions = new Map();
 const BASE_AUTH_DIR = path.join(__dirname, 'auth_session_store');
+const MAX_CONCURRENT_SOCKETS = 3;
 
 function getOrCreateTenantSession(lawyerId) {
     const key = String(lawyerId || 'default');
@@ -255,20 +256,78 @@ function getOrCreateTenantSession(lawyerId) {
             sock: null,
             qr: null,
             connecting: false,
-            reconnectTimer: null
+            reconnectTimer: null,
+            reconnectAttempts: 0,
+            lastError: null
         });
     }
     return whatsappSessions.get(key);
 }
 
-async function connectMessagingSocket(lawyerId = 'default') {
+function getActiveOrConnectingCount() {
+    let count = 0;
+    for (const s of whatsappSessions.values()) {
+        if (s.connecting || s.sock) count += 1;
+    }
+    return count;
+}
+
+async function resetTenantAuthSession(lawyerId) {
+    const key = String(lawyerId || 'default');
+    const session = getOrCreateTenantSession(key);
+    if (session.reconnectTimer) {
+        clearTimeout(session.reconnectTimer);
+        session.reconnectTimer = null;
+    }
+    session.connecting = false;
+    session.reconnectAttempts = 0;
+    session.qr = null;
+    session.lastError = null;
+
+    if (session.sock) {
+        try {
+            session.sock.ev.removeAllListeners();
+            session.sock.end(undefined);
+        } catch (_) {}
+        session.sock = null;
+    }
+
+    const authDir = path.join(BASE_AUTH_DIR, `lawyer_${key}`);
+    if (fs.existsSync(authDir)) {
+        fs.rmSync(authDir, { recursive: true, force: true });
+    }
+}
+
+async function connectMessagingSocket(lawyerId = 'default', options = {}) {
+    const { waitForQrMs = 5000 } = options;
     const key = String(lawyerId || 'default');
     const session = getOrCreateTenantSession(key);
 
-    if (session.connecting) {
+    if (session.sock?.user) {
         return session;
     }
+    if (session.connecting) {
+        if (waitForQrMs > 0 && !session.qr) {
+            await new Promise((resolve) => {
+                const start = Date.now();
+                const iv = setInterval(() => {
+                    if (session.qr || session.sock?.user || Date.now() - start >= waitForQrMs) {
+                        clearInterval(iv);
+                        resolve();
+                    }
+                }, 200);
+            });
+        }
+        return session;
+    }
+
+    if (getActiveOrConnectingCount() >= MAX_CONCURRENT_SOCKETS) {
+        session.lastError = 'Too many active WhatsApp sockets; try again in a few seconds.';
+        return session;
+    }
+
     session.connecting = true;
+    session.lastError = null;
 
     try {
         const authDir = path.join(BASE_AUTH_DIR, `lawyer_${key}`);
@@ -278,48 +337,85 @@ async function connectMessagingSocket(lawyerId = 'default') {
         const sock = makeWASocket({
             auth: state,
             printQRInTerminal: false,
+            browser: ['L3 Legal Suite', 'Chrome', '120.0.0'],
             logger: pino({ level: 'silent' })
         });
 
         session.sock = sock;
 
-        sock.ev.on('connection.update', (update) => {
+        sock.ev.on('connection.update', async (update) => {
             const { connection, lastDisconnect, qr } = update;
             if (qr) {
                 session.qr = qr;
-                console.log(`[BAILEYS SOCKET][Tenant ${key}] New QR Code generated for scanning.`);
+                session.reconnectAttempts = 0;
+                console.log(`[BAILEYS SOCKET][Tenant ${key}] QR Code ready.`);
             }
-            if (connection === 'close') {
+            if (connection === 'open') {
+                session.connecting = false;
+                session.reconnectAttempts = 0;
+                session.qr = null;
+                session.lastError = null;
+                console.log(`[BAILEYS SOCKET][Tenant ${key}] Connected (${sock.user?.id || 'session active'}).`);
+            } else if (connection === 'close') {
                 session.connecting = false;
                 const statusCode = lastDisconnect?.error?.output?.statusCode;
-                const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-                console.log(`[BAILEYS SOCKET][Tenant ${key}] Connection closed. Reconnecting:`, shouldReconnect);
-                if (!shouldReconnect) {
+                const reasonMsg = lastDisconnect?.error?.message || 'Unknown disconnect';
+                session.lastError = `${statusCode || 'ERR'}: ${reasonMsg}`;
+
+                try {
+                    sock.ev.removeAllListeners();
+                    sock.end(undefined);
+                } catch (_) {}
+                session.sock = null;
+
+                if (statusCode === DisconnectReason.loggedOut || statusCode === 401) {
+                    console.log(`[BAILEYS SOCKET][Tenant ${key}] Logged out (401). Clearing stale auth folder.`);
+                    fs.rmSync(authDir, { recursive: true, force: true });
                     session.qr = null;
-                    session.sock = null;
-                } else if (!session.reconnectTimer) {
+                    session.reconnectAttempts = 0;
+                    return;
+                }
+
+                session.reconnectAttempts += 1;
+                if (session.reconnectAttempts > 5) {
+                    console.warn(`[BAILEYS SOCKET][Tenant ${key}] Max reconnect attempts reached (${session.lastError}). Pausing auto-retry.`);
+                    return;
+                }
+
+                const delayMs = Math.min(30000, 4000 * session.reconnectAttempts);
+                console.log(`[BAILEYS SOCKET][Tenant ${key}] Closed (${session.lastError}). Retry #${session.reconnectAttempts} in ${delayMs}ms.`);
+                if (!session.reconnectTimer) {
                     session.reconnectTimer = setTimeout(() => {
                         session.reconnectTimer = null;
                         connectMessagingSocket(key);
-                    }, 3000);
+                    }, delayMs);
                 }
-            } else if (connection === 'open') {
-                session.connecting = false;
-                session.qr = null;
-                console.log(`[BAILEYS SOCKET][Tenant ${key}] Connection opened successfully via Baileys.`);
             }
         });
 
         sock.ev.on('creds.update', saveCreds);
+
+        if (waitForQrMs > 0) {
+            await new Promise((resolve) => {
+                const start = Date.now();
+                const iv = setInterval(() => {
+                    if (session.qr || session.sock?.user || !session.connecting || Date.now() - start >= waitForQrMs) {
+                        clearInterval(iv);
+                        resolve();
+                    }
+                }, 200);
+            });
+        }
     } catch (err) {
         session.connecting = false;
-        console.error(`[BAILEYS SOCKET][Tenant ${key}] Failed to initialize socket:`, err.message);
+        session.lastError = err.message;
+        console.error(`[BAILEYS SOCKET][Tenant ${key}] Init error:`, err.message);
     }
 
     return session;
 }
 
-// --- MYSQL DIRECT-INSERT FIRM PROVISIONER & POLLER ---
+// --- MYSQL FIRM REGISTRY HELPER ---
 const provisionedFirmIds = new Set();
 
 async function provisionMysqlLawFirms() {
@@ -327,19 +423,7 @@ async function provisionMysqlLawFirms() {
         const [firms] = await pool.query(
             'SELECT id, firm_name, email, password_hash, payment_status FROM lawyers ORDER BY id ASC'
         );
-
-        firms.forEach((firm, index) => {
-            const slotNumber = index + 1;
-            const authDir = path.join(BASE_AUTH_DIR, `lawyer_${firm.id}`);
-
-            if (!provisionedFirmIds.has(firm.id)) {
-                provisionedFirmIds.add(firm.id);
-                fs.mkdirSync(authDir, { recursive: true });
-                connectMessagingSocket(firm.id);
-                console.log(`[MYSQL FIRM SYNC] Provisioned law firm #${firm.id} ("${firm.firm_name}", ${firm.email}) in slot ${slotNumber}.`);
-            }
-        });
-
+        firms.forEach((firm) => provisionedFirmIds.add(firm.id));
         return firms;
     } catch (err) {
         console.warn('[MYSQL FIRM SYNC WARNING]:', err.message);
@@ -349,28 +433,15 @@ async function provisionMysqlLawFirms() {
 
 async function restoreAllExistingTenantSessions() {
     try {
+        await initializeDatabaseTables();
         await provisionMysqlLawFirms();
-        if (fs.existsSync(BASE_AUTH_DIR)) {
-            const entries = fs.readdirSync(BASE_AUTH_DIR, { withFileTypes: true });
-            for (const entry of entries) {
-                if (entry.isDirectory() && entry.name.startsWith('lawyer_')) {
-                    const idPart = entry.name.replace('lawyer_', '');
-                    if (idPart) {
-                        await connectMessagingSocket(idPart);
-                    }
-                }
-            }
-        }
+        console.log('[BAILEYS MULTI-TENANT] Initialized on-demand socket manager.');
     } catch (err) {
-        console.warn('[BAILEYS MULTI-TENANT] Session restore warning:', err.message);
+        console.warn('[BAILEYS MULTI-TENANT] Init warning:', err.message);
     }
 }
 
-(async () => {
-    await initializeDatabaseTables();
-    await restoreAllExistingTenantSessions();
-    setInterval(provisionMysqlLawFirms, 30 * 1000);
-})();
+restoreAllExistingTenantSessions();
 
 function formatMsisdn(phone) {
     let digits = phone ? String(phone).replace(/\D/g, '') : '';
@@ -516,7 +587,7 @@ async function sendWhatsAppMessage(phone, message, lawyerId = 'default', options
     const session = getOrCreateTenantSession(lawyerId);
     const activeSock = session?.sock;
 
-    if (activeSock) {
+    if (activeSock?.user) {
         try {
             const jid = `${formattedPhone}@s.whatsapp.net`;
             await activeSock.sendMessage(jid, { text: message });
@@ -656,7 +727,7 @@ async function notifyAllRelevantParties({ lawyerId, recipientPhone, message, inc
     }
 }
 
-// --- JOB SUBSCRIBER ALERT DISPATCHER (ALWAYS USING POSTING FIRM'S LINKED NUMBER) ---
+// --- JOB SUBSCRIBER ALERT DISPATCHER ---
 function formatJobAlertMessage(job, firmName, senderNumber, shareUrl) {
     return [
         `NEW LEGAL VACANCY: ${job.job_title}`,
@@ -680,10 +751,6 @@ async function notifyJobSubscribers(job, firmName, shareUrl, lawyerId) {
         const firmSender = await getFirmSenderConfig(lawyerId);
         const activeFirmName = firmName || firmSender.firmName;
         const senderNumber = firmSender.whatsappNumber || firmSender.smsSenderAddress || null;
-
-        if (lawyerId) {
-            await connectMessagingSocket(lawyerId);
-        }
 
         const [subscribers] = await pool.query(
             'SELECT * FROM job_subscribers WHERE is_active = 1 ORDER BY id ASC'
@@ -720,7 +787,7 @@ async function notifyJobSubscribers(job, firmName, shareUrl, lawyerId) {
                 continue;
             }
 
-            const prefChannel = String(sub.channel || 'dual').toLowerCase();
+            const prefChannel = String(sub.channel || 'whatsapp').toLowerCase();
             const phone = sub.phone ? normalizePhone(sub.phone) : '';
 
             let waSent = false;
@@ -857,13 +924,13 @@ app.get('/', (req, res) => {
         status: 'online',
         system: 'L3 Legal Practice Management Suite & Enterprise POS',
         frontendBaseUrl: PUBLIC_JOB_BASE_URL,
-        baileysSocket: connectedTenants.length > 0 ? `connected (${connectedTenants.length} tenant(s))` : 'multi-tenant ready',
+        baileysSocket: connectedTenants.length > 0 ? `connected (${connectedTenants.length} tenant(s))` : 'on-demand ready',
         activeWhatsAppTenants: connectedTenants,
         freeFirmQuota: FREE_FIRM_LIMIT,
         provisionedMysqlFirms: provisionedFirmIds.size,
         watiChatbotWebhook: 'active',
         smsGateway: 'active (MTN Messaging SMS v3.0.0)',
-        version: '6.6.2-production',
+        version: '6.6.3-production',
         timestamp: new Date().toISOString()
     });
 });
@@ -875,7 +942,7 @@ app.get('/api/health', async (req, res) => {
         connection.release();
         res.status(200).json({
             database: 'connected',
-            baileys: 'multi-tenant-active',
+            baileys: 'on-demand-active',
             watiWebhook: 'active',
             smsGateway: 'active',
             status: 'healthy'
@@ -944,7 +1011,6 @@ app.post('/api/register', async (req, res) => {
         );
 
         provisionedFirmIds.add(result.insertId);
-        connectMessagingSocket(result.insertId);
 
         if (phone) {
             await notifyAllRelevantParties({
@@ -1034,7 +1100,6 @@ app.post('/api/login', async (req, res) => {
         }
 
         provisionedFirmIds.add(lawyer.id);
-        connectMessagingSocket(lawyer.id);
 
         const token = jwt.sign({ id: lawyer.id, email: lawyer.email, firmName: lawyer.firm_name }, JWT_SECRET, { expiresIn: '24h' });
         res.status(200).json({ success: true, token, message: 'Authentication successful.', firmName: lawyer.firm_name });
@@ -1326,12 +1391,12 @@ app.post('/api/jobs/subscribe', async (req, res) => {
         const cleanPhone = cleanPhoneRaw ? normalizePhone(cleanPhoneRaw) : null;
         const cleanChannel = ['whatsapp', 'sms', 'dual'].includes(String(channel || '').toLowerCase())
             ? String(channel).toLowerCase()
-            : 'dual';
+            : 'whatsapp';
         const cleanLocation = (preferredLocation || preferred_location || '').trim() || null;
         const cleanType = (preferredType || preferred_type || '').trim() || null;
 
         if (!cleanEmail && !cleanPhone) {
-            return res.status(400).json({ error: 'Please provide a phone number or email address to subscribe.' });
+            return res.status(400).json({ error: 'Please provide a WhatsApp number to subscribe.' });
         }
 
         const [existing] = await pool.query(
@@ -1360,7 +1425,7 @@ app.post('/api/jobs/subscribe', async (req, res) => {
         }
 
         if (cleanPhone) {
-            const confirmMsg = `L3 Legal Jobs Alert: You are subscribed to instant legal vacancy alerts with full job details and links.`;
+            const confirmMsg = `L3 Legal Jobs Alert: You are subscribed to WhatsApp legal vacancy alerts with shareable links.`;
             if (cleanChannel === 'whatsapp') await sendWhatsAppMessage(cleanPhone, confirmMsg, 'default');
             else if (cleanChannel === 'sms') await sendSmsApi(cleanPhone, confirmMsg, null);
             else await dispatchDualNotification(cleanPhone, confirmMsg, 'default');
@@ -1368,7 +1433,7 @@ app.post('/api/jobs/subscribe', async (req, res) => {
 
         res.status(201).json({
             success: true,
-            message: 'Subscribed! You will receive full job details and unique links whenever a law firm posts a job.'
+            message: 'Subscribed! You will receive WhatsApp alerts whenever new vacancies are posted.'
         });
     } catch (err) {
         res.status(500).json({ error: 'Failed to save job alert subscription: ' + err.message });
@@ -1741,13 +1806,22 @@ app.post('/api/legal/wati/webhook', async (req, res) => {
 });
 
 app.get('/api/legal/whatsapp/qr', authenticateToken, async (req, res) => {
-    const session = await connectMessagingSocket(req.user.id);
-    res.status(200).json({
-        tenantId: req.user.id,
-        connected: !!session?.sock?.user,
-        qr: session?.qr || null,
-        user: session?.sock?.user || null
-    });
+    try {
+        if (req.query.reset === '1' || req.query.force === '1') {
+            await resetTenantAuthSession(req.user.id);
+        }
+        const session = await connectMessagingSocket(req.user.id, { waitForQrMs: 5000 });
+        res.status(200).json({
+            tenantId: req.user.id,
+            connected: !!session?.sock?.user,
+            connecting: !!session?.connecting,
+            qr: session?.qr || null,
+            user: session?.sock?.user || null,
+            lastError: session?.lastError || null
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
 });
 
 app.post('/api/legal/sms/send', authenticateToken, async (req, res) => {
@@ -1791,6 +1865,6 @@ const PORT = process.env.PORT || 10000;
 app.listen(PORT, () => {
     console.log('============================================================');
     console.log(`L3 Legal System Backend Engine running on port ${PORT}`);
-    console.log('Multi-Tenant Baileys, Wati Webhook, MTN SMS v3.0.0 & Deduplicated.');
+    console.log('On-Demand Baileys, Wati Webhook, MTN SMS v3.0.0 & Deduplicated.');
     console.log('============================================================');
 });
