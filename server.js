@@ -17,7 +17,8 @@ const pino = require('pino');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const FormData = require('form-data');
+const FormData = require('form-data'); // form-data v4.0.1
+const Mailgun = require('mailgun.js'); // mailgun.js v11.1.0
 const baileys = require('@whiskeysockets/baileys');
 const {
     default: makeWASocket,
@@ -57,12 +58,38 @@ const PAYFAST_FEE_AMOUNT = process.env.PAYFAST_FEE_AMOUNT || '300.00';
 const WATI_BASE_URL = process.env.WATI_BASE_URL;
 const WATI_API_KEY = process.env.WATI_API_KEY;
 
-// Mailgun Configuration (env-only)
+// Mailgun Configuration (env-only, mailgun.js SDK)
 const MAILGUN_API_KEY = process.env.MAILGUN_API_KEY;
 const MAILGUN_DOMAIN = process.env.MAILGUN_DOMAIN;
 const MAILGUN_BASE_URL = (process.env.MAILGUN_BASE_URL || 'https://api.mailgun.net').replace(/\/+$/, '');
 const MAILGUN_FROM = process.env.MAILGUN_FROM;
 const VAT_RATE = 0.15;
+
+const MailgunCtor = Mailgun.default || Mailgun;
+const mailgunSdk = new MailgunCtor(FormData);
+let mailgunClientCache = { key: null, url: null, client: null };
+
+function getMailgunClient() {
+    if (!MAILGUN_API_KEY) {
+        throw new Error('MAILGUN_API_KEY must be set in environment variables.');
+    }
+    if (
+        !mailgunClientCache.client ||
+        mailgunClientCache.key !== MAILGUN_API_KEY ||
+        mailgunClientCache.url !== MAILGUN_BASE_URL
+    ) {
+        mailgunClientCache = {
+            key: MAILGUN_API_KEY,
+            url: MAILGUN_BASE_URL,
+            client: mailgunSdk.client({
+                username: 'api',
+                key: MAILGUN_API_KEY,
+                url: MAILGUN_BASE_URL
+            })
+        };
+    }
+    return mailgunClientCache.client;
+}
 
 if (!JWT_SECRET) {
     console.warn('[CONFIG WARNING] JWT_SECRET is not set in environment variables.');
@@ -746,7 +773,7 @@ async function sendSmsApi(phone, message, lawyerId = null, options = {}) {
     };
 }
 
-// --- MAILGUN HELPER (ENV-ONLY) ---
+// --- MAILGUN HELPER (mailgun.js v11.1.0 + form-data v4.0.1, ENV-ONLY) ---
 async function sendMailgunMessage({
     to,
     cc,
@@ -761,46 +788,42 @@ async function sendMailgunMessage({
     if (!MAILGUN_API_KEY || !MAILGUN_DOMAIN) {
         throw new Error('MAILGUN_API_KEY and MAILGUN_DOMAIN must be set in environment variables.');
     }
-    const resolvedFrom = from || MAILGUN_FROM || `postmaster@${MAILGUN_DOMAIN}`;
-    const form = new FormData();
-    form.append('from', resolvedFrom);
+    const mg = getMailgunClient();
+    const resolvedFrom = from || MAILGUN_FROM || `Mailgun Sandbox <postmaster@${MAILGUN_DOMAIN}>`;
 
     const toList = Array.isArray(to) ? to.filter(Boolean) : [to].filter(Boolean);
     if (!toList.length) throw new Error('At least one recipient email in "to" is required.');
-    toList.forEach((addr) => form.append('to', String(addr).trim()));
 
     const ccList = Array.isArray(cc) ? cc.filter(Boolean) : (cc ? [cc] : []);
-    ccList.forEach((addr) => form.append('cc', String(addr).trim()));
-
     const bccList = Array.isArray(bcc) ? bcc.filter(Boolean) : (bcc ? [bcc] : []);
-    bccList.forEach((addr) => form.append('bcc', String(addr).trim()));
 
-    if (replyTo) form.append('h:Reply-To', String(replyTo).trim());
-    form.append('subject', String(subject || 'Notification').trim());
-    if (text) form.append('text', String(text));
-    if (html) form.append('html', String(html));
-    if (!text && !html) form.append('text', ' ');
+    const messageData = {
+        from: resolvedFrom,
+        to: toList.map((addr) => String(addr).trim()),
+        subject: String(subject || 'Notification').trim(),
+        text: text || (html ? ' ' : ' ')
+    };
 
+    if (ccList.length) messageData.cc = ccList.map((addr) => String(addr).trim());
+    if (bccList.length) messageData.bcc = bccList.map((addr) => String(addr).trim());
+    if (replyTo) messageData['h:Reply-To'] = String(replyTo).trim();
+    if (html) messageData.html = String(html);
+
+    const parsedAttachments = [];
     for (const att of attachments) {
         if (!att?.dataBase64) continue;
         const cleaned = att.dataBase64.includes(',') ? att.dataBase64.split(',')[1] : att.dataBase64;
         const buf = Buffer.from(cleaned, 'base64');
-        form.append('attachment', buf, {
+        parsedAttachments.push({
             filename: att.filename || 'attachment.bin',
-            contentType: att.contentType || 'application/octet-stream'
+            data: buf
         });
     }
+    if (parsedAttachments.length) {
+        messageData.attachment = parsedAttachments;
+    }
 
-    const authHeader = 'Basic ' + Buffer.from(`api:${MAILGUN_API_KEY}`).toString('base64');
-    const url = `${MAILGUN_BASE_URL}/v3/${MAILGUN_DOMAIN}/messages`;
-    const response = await axios.post(url, form, {
-        headers: {
-            ...form.getHeaders(),
-            Authorization: authHeader
-        },
-        timeout: 20000
-    });
-    return response.data;
+    return await mg.messages.create(MAILGUN_DOMAIN, messageData);
 }
 
 // --- DUAL NOTIFICATION DISPATCHER ---
@@ -999,7 +1022,7 @@ app.get('/', (req, res) => {
         watiChatbotWebhook: Boolean(WATI_API_KEY && WATI_BASE_URL) ? 'configured' : 'missing-env',
         smsGateway: Boolean(SMS_API_KEY && SMS_API_SECRET) ? 'configured' : 'missing-env',
         mailgunConfigured: Boolean(MAILGUN_API_KEY && MAILGUN_DOMAIN),
-        version: '6.8.0-env-only-mailgun',
+        version: '6.9.0-mailgun-js-sdk',
         timestamp: new Date().toISOString()
     });
 });
@@ -1871,7 +1894,7 @@ app.post('/api/legal/mailgun/send', authenticateToken, async (req, res) => {
             mailgun: result
         });
     } catch (err) {
-        const statusCode = err.response?.status || 500;
+        const statusCode = err.response?.status || err.status || 500;
         const detail = err.response?.data ? JSON.stringify(err.response.data) : err.message;
         res.status(statusCode).json({ success: false, error: 'Mailgun send failed: ' + detail });
     }
