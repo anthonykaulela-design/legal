@@ -1,23 +1,25 @@
 {
-  "name": "l3-legal-practice-suite",
-  "version": "6.7.1",
-  "description": "L3 Legal Practice Management Suite & Enterprise POS Backend",
+  "name": "l3-legal-practice-suite-backend",
+  "version": "6.9.0",
+  "description": "L3 Legal Practice Management & Enterprise POS Suite Backend Server (Node.js, Express, TiDB/MySQL, Baileys, Mailgun)",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=18.0.0"
   },
   "dependencies": {
     "@whiskeysockets/baileys": "^6.7.0",
     "axios": "^1.7.9",
     "bcryptjs": "^2.4.3",
     "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "form-data": "^4.0.1",
     "jsonwebtoken": "^9.0.2",
+    "mailgun.js": "^11.1.0",
     "mysql2": "^3.12.0",
     "pdfkit": "^0.15.2",
     "pino": "^9.6.0"
